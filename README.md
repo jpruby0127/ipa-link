@@ -16,15 +16,21 @@
 
 ---
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
+  <img src="docs/screenshots/light.png" alt="IPA Link 界面预览" width="100%">
+</picture>
+
 一个极简的 macOS 小工具：**把 `.ipa` 拖进窗口，自动在局域网里起一个 HTTP 服务，生成安装链接**。配合 [LiveContainer](https://github.com/LiveContainer/LiveContainer)、SideStore、AltStore 等工具的 **Install from URL** 功能，iPhone 上不用数据线、不用文件传输，粘贴链接即可安装。
 
 为什么做这个：用 `python3 -m http.server` 手动传 IPA 也能用，但每次都要敲命令、查 IP、拼 URL。这个 App 把这些步骤变成三次点击。
 
 ## ✨ 功能
 
-- 🎯 **拖入即用**：把 `.ipa` 拖进窗口，服务自动启动
+- 🎯 **拖入即用**：把 `.ipa` 拖进窗口（甚至拖到 Dock 图标上），服务自动启动
 - 🔗 **一键复制**：链接固定为 `http://<Mac 局域网 IP>:<端口>/app.ipa`，点「复制链接」直接粘贴到手机
 - 📱 **二维码**：窗口内显示二维码，手机相机扫码也能拿到地址
+- 🌗 **深色 / 浅色**：跟随系统外观自动切换
 - 🔀 **端口自动避让**：默认 8765，被占用时自动顺延（8765–8769）
 - 📊 **下载状态**：状态栏实时显示「正在下载 N」
 - 🧹 **无后台残留**：关闭窗口 = 自动停止服务

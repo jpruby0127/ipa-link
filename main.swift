@@ -90,11 +90,7 @@ final class FileServer {
     private func receiveHeaders(_ conn: NWConnection, accumulated: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else { conn.cancel(); return }
-            if let error = error {
-                conn.cancel()
-                _ = error
-                return
-            }
+            if error != nil { conn.cancel(); return }
             var buf = accumulated
             if let data { buf.append(data) }
             if buf.range(of: Data("\r\n\r\n".utf8)) == nil && !isComplete && buf.count < 65536 {
@@ -123,8 +119,7 @@ final class FileServer {
             if method == "HEAD" { conn.cancel(); return }
             self.activeDownloads += 1
             DispatchQueue.main.async { self.onStateChange?() }
-            self.stream(file: fileURL, to: conn) { ok in
-                _ = ok
+            self.stream(file: fileURL, to: conn) { _ in
                 conn.cancel()
                 DispatchQueue.main.async {
                     self.activeDownloads = max(0, self.activeDownloads - 1)
@@ -151,18 +146,172 @@ final class FileServer {
     }
 }
 
-// MARK: - Drag & drop view
+// MARK: - Palette (follows system appearance)
 
-final class DropView: NSView {
-    var onFile: ((URL) -> Void)?
-    private var highlighted = false { didSet { needsDisplay = true } }
+enum Palette {
+    static let accent = NSColor(srgbRed: 0xF0 / 255, green: 0x88 / 255, blue: 0x2A / 255, alpha: 1)
+    static let accentPressed = NSColor(srgbRed: 0xD9 / 255, green: 0x76 / 255, blue: 0x20 / 255, alpha: 1)
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        registerForDraggedTypes([.fileURL])
-        wantsLayer = true
+    static func dyn(_ light: NSColor, _ dark: NSColor) -> NSColor {
+        NSColor(name: nil) { ap in
+            ap.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+        }
     }
-    required init?(coder: NSCoder) { fatalError() }
+    static let bg = dyn(NSColor(srgbRed: 0.961, green: 0.961, blue: 0.969, alpha: 1),
+                        NSColor(srgbRed: 0.110, green: 0.106, blue: 0.133, alpha: 1))
+    static let card = dyn(NSColor.white,
+                          NSColor(srgbRed: 0.169, green: 0.165, blue: 0.200, alpha: 1))
+    static let cardBorder = dyn(NSColor.black.withAlphaComponent(0.06),
+                                NSColor.white.withAlphaComponent(0.08))
+    static let secondaryButton = dyn(NSColor(srgbRed: 0.918, green: 0.918, blue: 0.933, alpha: 1),
+                                     NSColor(srgbRed: 0.235, green: 0.231, blue: 0.275, alpha: 1))
+    static let secondaryButtonPressed = dyn(NSColor(srgbRed: 0.863, green: 0.863, blue: 0.882, alpha: 1),
+                                            NSColor(srgbRed: 0.286, green: 0.282, blue: 0.333, alpha: 1))
+    static let green = NSColor(srgbRed: 0.204, green: 0.780, blue: 0.349, alpha: 1)
+}
+
+// MARK: - Cards & buttons (self-drawn)
+
+class CardView: NSView {
+    var highlighted = false { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: r, xRadius: 14, yRadius: 14)
+        (highlighted ? Palette.accent.withAlphaComponent(0.10) : Palette.card).setFill()
+        path.fill()
+        (highlighted ? Palette.accent.withAlphaComponent(0.9) : Palette.cardBorder).setStroke()
+        path.lineWidth = highlighted ? 1.5 : 1
+        path.stroke()
+    }
+}
+
+final class PillButton: NSButton {
+    enum Kind { case primary, secondary }
+    var kind: Kind = .secondary { didSet { needsDisplay = true } }
+    private var pressed = false { didSet { needsDisplay = true } }
+
+    override var isEnabled: Bool { didSet { needsDisplay = true } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let h = bounds.height
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: min(h / 2, 10), yRadius: min(h / 2, 10))
+        var bg: NSColor
+        var fg: NSColor
+        switch kind {
+        case .primary:
+            bg = pressed ? Palette.accentPressed : Palette.accent
+            fg = .white
+        case .secondary:
+            bg = pressed ? Palette.secondaryButtonPressed : Palette.secondaryButton
+            fg = NSColor.labelColor
+        }
+        if !isEnabled { bg = bg.withAlphaComponent(0.4) }
+        bg.setFill()
+        path.fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+            .foregroundColor: isEnabled ? fg : fg.withAlphaComponent(0.5)
+        ]
+        let str = NSAttributedString(string: title, attributes: attrs)
+        let size = str.size()
+        str.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        pressed = true
+        var upInside = false
+        while true {
+            guard let e = window?.nextEvent(matching: [.leftMouseUp, .leftMouseDragged]) else { break }
+            let p = convert(e.locationInWindow, from: nil)
+            if e.type == .leftMouseDragged {
+                pressed = bounds.contains(p)
+            } else {
+                pressed = false
+                upInside = bounds.contains(p)
+                break
+            }
+        }
+        if upInside, let action {
+            NSApp.sendAction(action, to: target, from: self)
+        }
+    }
+}
+
+final class DotView: NSView {
+    var color: NSColor = Palette.green { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1)).fill()
+    }
+}
+
+final class BadgeIconView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.accent.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
+
+        let white = NSColor.white
+        white.setStroke()
+
+        let phone = NSBezierPath(roundedRect: NSRect(x: 14, y: 9, width: 20, height: 30), xRadius: 5, yRadius: 5)
+        phone.lineWidth = 2
+        phone.stroke()
+
+        let shaft = NSBezierPath()
+        shaft.lineWidth = 2.2
+        shaft.lineCapStyle = .round
+        shaft.move(to: NSPoint(x: 24, y: 31))
+        shaft.line(to: NSPoint(x: 24, y: 21))
+        shaft.stroke()
+
+        let head = NSBezierPath()
+        head.lineWidth = 2.2
+        head.lineCapStyle = .round
+        head.lineJoinStyle = .round
+        head.move(to: NSPoint(x: 20, y: 25))
+        head.line(to: NSPoint(x: 24, y: 21))
+        head.line(to: NSPoint(x: 28, y: 25))
+        head.stroke()
+    }
+}
+
+final class QRBackgroundView: NSView {
+    var image: NSImage? { didSet { needsDisplay = true } }
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10)
+        NSColor.white.setFill()
+        path.fill()
+        Palette.cardBorder.setStroke()
+        path.lineWidth = 1
+        path.stroke()
+        if let image {
+            let inset: CGFloat = 8
+            image.draw(in: bounds.insetBy(dx: inset, dy: inset))
+        } else if let icon = NSImage(systemSymbolName: "qrcode", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 44, weight: .light)
+                .applying(.init(paletteColors: [NSColor.tertiaryLabelColor]))
+            if let tinted = icon.withSymbolConfiguration(cfg) {
+                let s = tinted.size
+                tinted.draw(in: NSRect(x: (bounds.width - s.width) / 2,
+                                       y: (bounds.height - s.height) / 2,
+                                       width: s.width, height: s.height))
+            }
+        }
+    }
+}
+
+// MARK: - Root view (window background + whole-window drop)
+
+final class RootView: NSView {
+    var onFile: ((URL) -> Void)?
+    private var dragHighlight = false { didSet { dropCard?.highlighted = dragHighlight } }
+    weak var dropCard: CardView?
+
+    override func draw(_ dirtyRect: NSRect) {
+        Palette.bg.setFill()
+        bounds.fill()
+    }
 
     private func ipaURL(from info: NSDraggingInfo) -> URL? {
         guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else { return nil }
@@ -170,26 +319,15 @@ final class DropView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if ipaURL(from: sender) != nil { highlighted = true; return .copy }
+        if ipaURL(from: sender) != nil { dragHighlight = true; return .copy }
         return []
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) { highlighted = false }
-    override func draggingEnded(_ sender: NSDraggingInfo) { highlighted = false }
-
+    override func draggingExited(_ sender: NSDraggingInfo?) { dragHighlight = false }
+    override func draggingEnded(_ sender: NSDraggingInfo) { dragHighlight = false }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        highlighted = false
+        dragHighlight = false
         if let url = ipaURL(from: sender) { onFile?(url); return true }
         return false
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.controlBackgroundColor.setFill()
-        bounds.fill()
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 6, dy: 6), xRadius: 10, yRadius: 10)
-        (highlighted ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
-        path.lineWidth = 2
-        path.setLineDash([6, 4], count: 2, phase: 0)
-        path.stroke()
     }
 }
 
@@ -197,94 +335,142 @@ final class DropView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
-    private var dropView: DropView!
-    private var fileLabel: NSTextField!
+    private var root: RootView!
+    private var dropCard: CardView!
+    private var fileTitle: NSTextField!
+    private var fileSub: NSTextField!
     private var urlField: NSTextField!
-    private var qrView: NSImageView!
-    private var statusLabel: NSTextField!
-    private var startButton: NSButton!
-    private var copyButton: NSButton!
+    private var linkStatusDot: DotView!
+    private var linkStatus: NSTextField!
+    private var qrBox: QRBackgroundView!
+    private var startButton: PillButton!
+    private var copyButton: PillButton!
     private let server = FileServer()
     private var currentFile: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildUI()
         server.onStateChange = { [weak self] in self?.refresh() }
+        for arg in CommandLine.arguments.dropFirst() {
+            let u = URL(fileURLWithPath: arg)
+            if u.pathExtension.lowercased() == "ipa", FileManager.default.fileExists(atPath: u.path) {
+                load(url: u)
+                break
+            }
+        }
         refresh()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if let u = urls.first(where: { $0.pathExtension.lowercased() == "ipa" }) { load(url: u) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: size, weight: weight)
+        l.textColor = color
+        return l
+    }
+
     private func buildUI() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 400),
-                          styleMask: [.titled, .closable, .miniaturizable],
+        let W: CGFloat = 660, H: CGFloat = 486
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: W, height: H),
+                          styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         window.title = "IPA 安装链接"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
         window.center()
 
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 400))
-        window.contentView = content
+        // 支持 -AppleInterfaceStyle Dark|Light 强制外观（用于截图/测试）
+        if let idx = CommandLine.arguments.firstIndex(of: "-AppleInterfaceStyle"), idx + 1 < CommandLine.arguments.count {
+            let v = CommandLine.arguments[idx + 1].lowercased()
+            window.appearance = NSAppearance(named: v == "dark" ? .darkAqua : .aqua)
+        }
 
-        dropView = DropView(frame: NSRect(x: 16, y: 220, width: 320, height: 160))
-        dropView.onFile = { [weak self] url in self?.load(url: url) }
-        content.addSubview(dropView)
+        root = RootView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        root.registerForDraggedTypes([.fileURL])
+        window.contentView = root
+        root.onFile = { [weak self] url in self?.load(url: url) }
 
-        let dropHint = NSTextField(labelWithString: "把 .ipa 拖到这里\n或点下方「选择 IPA…」")
-        dropHint.alignment = .center
-        dropHint.font = .systemFont(ofSize: 14)
-        dropHint.textColor = .secondaryLabelColor
-        dropHint.frame = NSRect(x: 26, y: 270, width: 300, height: 60)
-        content.addSubview(dropHint)
+        let title = label("IPA 安装链接", size: 26, weight: .bold)
+        title.frame = NSRect(x: 28, y: 402, width: 400, height: 34)
+        root.addSubview(title)
 
-        fileLabel = NSTextField(labelWithString: "未选择文件")
-        fileLabel.font = .systemFont(ofSize: 12)
-        fileLabel.textColor = .secondaryLabelColor
-        fileLabel.lineBreakMode = .byTruncatingMiddle
-        fileLabel.frame = NSRect(x: 16, y: 192, width: 528, height: 18)
-        content.addSubview(fileLabel)
+        let subtitle = label("把 .ipa 变成一条局域网安装链接，手机扫码或粘贴即可安装", size: 13, color: .secondaryLabelColor)
+        subtitle.frame = NSRect(x: 28, y: 378, width: 540, height: 18)
+        root.addSubview(subtitle)
 
-        qrView = NSImageView(frame: NSRect(x: 392, y: 220, width: 152, height: 152))
-        qrView.imageScaling = .scaleProportionallyUpOrDown
-        content.addSubview(qrView)
+        // drop card
+        dropCard = CardView(frame: NSRect(x: 28, y: 232, width: 604, height: 126))
+        root.dropCard = dropCard
+        root.addSubview(dropCard)
 
-        let urlTitle = NSTextField(labelWithString: "安装链接（手机与 Mac 需在同一 Wi-Fi）：")
-        urlTitle.font = .systemFont(ofSize: 12, weight: .medium)
-        urlTitle.frame = NSRect(x: 16, y: 150, width: 528, height: 18)
-        content.addSubview(urlTitle)
+        let badge = BadgeIconView(frame: NSRect(x: 24, y: 39, width: 48, height: 48))
+        dropCard.addSubview(badge)
+
+        fileTitle = label("把 .ipa 拖到这里", size: 15, weight: .semibold)
+        fileTitle.frame = NSRect(x: 88, y: 62, width: 300, height: 20)
+        dropCard.addSubview(fileTitle)
+
+        fileSub = label("也可以选择文件；服务只对外提供这一个 IPA", size: 12, color: .secondaryLabelColor)
+        fileSub.frame = NSRect(x: 88, y: 42, width: 320, height: 17)
+        dropCard.addSubview(fileSub)
+
+        let chooseButton = PillButton(title: "选择文件", target: self, action: #selector(chooseIPA))
+        chooseButton.kind = .secondary
+        chooseButton.bezelStyle = .regularSquare
+        chooseButton.isBordered = false
+        chooseButton.frame = NSRect(x: 372, y: 47, width: 100, height: 32)
+        dropCard.addSubview(chooseButton)
+
+        startButton = PillButton(title: "启动服务", target: self, action: #selector(toggleServer))
+        startButton.kind = .primary
+        startButton.bezelStyle = .regularSquare
+        startButton.isBordered = false
+        startButton.frame = NSRect(x: 480, y: 47, width: 100, height: 32)
+        dropCard.addSubview(startButton)
+
+        // link card
+        let linkCard = CardView(frame: NSRect(x: 28, y: 60, width: 604, height: 156))
+        root.addSubview(linkCard)
+
+        let linkTitle = label("安装链接", size: 12, weight: .semibold, color: .secondaryLabelColor)
+        linkTitle.frame = NSRect(x: 24, y: 122, width: 100, height: 16)
+        linkCard.addSubview(linkTitle)
 
         urlField = NSTextField(labelWithString: "—")
-        urlField.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
+        urlField.font = .monospacedSystemFont(ofSize: 16, weight: .semibold)
         urlField.lineBreakMode = .byTruncatingMiddle
-        urlField.frame = NSRect(x: 16, y: 120, width: 528, height: 22)
-        content.addSubview(urlField)
+        urlField.frame = NSRect(x: 24, y: 92, width: 400, height: 24)
+        linkCard.addSubview(urlField)
 
-        statusLabel = NSTextField(labelWithString: "服务未启动")
-        statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = .secondaryLabelColor
-        statusLabel.frame = NSRect(x: 16, y: 92, width: 528, height: 18)
-        content.addSubview(statusLabel)
+        linkStatusDot = DotView(frame: NSRect(x: 24, y: 66, width: 8, height: 8))
+        linkStatusDot.color = .tertiaryLabelColor
+        linkCard.addSubview(linkStatusDot)
 
-        let chooseButton = NSButton(title: "选择 IPA…", target: self, action: #selector(chooseIPA))
-        chooseButton.bezelStyle = .rounded
-        chooseButton.frame = NSRect(x: 16, y: 48, width: 110, height: 32)
-        content.addSubview(chooseButton)
+        linkStatus = label("服务未启动", size: 12, color: .secondaryLabelColor)
+        linkStatus.frame = NSRect(x: 38, y: 60, width: 300, height: 17)
+        linkCard.addSubview(linkStatus)
 
-        startButton = NSButton(title: "启动服务", target: self, action: #selector(toggleServer))
-        startButton.bezelStyle = .rounded
-        startButton.keyEquivalent = "\r"
-        startButton.frame = NSRect(x: 134, y: 48, width: 110, height: 32)
-        content.addSubview(startButton)
+        qrBox = QRBackgroundView(frame: NSRect(x: 452, y: 18, width: 128, height: 128))
+        linkCard.addSubview(qrBox)
 
-        copyButton = NSButton(title: "复制链接", target: self, action: #selector(copyURL))
-        copyButton.bezelStyle = .rounded
-        copyButton.frame = NSRect(x: 252, y: 48, width: 110, height: 32)
-        content.addSubview(copyButton)
+        copyButton = PillButton(title: "复制链接", target: self, action: #selector(copyURL))
+        copyButton.kind = .primary
+        copyButton.bezelStyle = .regularSquare
+        copyButton.isBordered = false
+        copyButton.frame = NSRect(x: 24, y: 16, width: 100, height: 32)
+        linkCard.addSubview(copyButton)
 
-        let hint = NSTextField(wrappingLabelWithString: "在手机上打开 LiveContainer（或其他安装器）→ 右上角 ＋ → Install from URL → 粘贴链接。首次安装如弹出防火墙提示，请点「允许」。用完直接关掉窗口即可。")
+        let hint = NSTextField(wrappingLabelWithString: "手机与 Mac 连同一 Wi-Fi · LiveContainer → ＋ → Install from URL · 关闭窗口即停止服务")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
-        hint.frame = NSRect(x: 16, y: 10, width: 528, height: 30)
-        content.addSubview(hint)
+        hint.frame = NSRect(x: 28, y: 26, width: 604, height: 16)
+        root.addSubview(hint)
 
         window.makeKeyAndOrderFront(nil)
     }
@@ -300,12 +486,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func load(url: URL) {
         currentFile = url
         server.stop()
-        let sizeMB = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber).map { Double($0.uint64Value) / 1_048_576 } ?? 0
-        fileLabel.stringValue = String(format: "%@  (%.0f MB)", url.lastPathComponent, sizeMB)
+        let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
+        let sizeMB = ((attrs[.size] as? NSNumber)?.uint64Value).map { Double($0) / 1_048_576 } ?? 0
+        fileTitle.stringValue = url.lastPathComponent
+        fileTitle.lineBreakMode = .byTruncatingMiddle
+        fileSub.stringValue = String(format: "%.0f MB · 拖入新的 IPA 可直接替换", sizeMB)
         do {
             try server.start(file: url)
         } catch {
-            statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
+            linkStatus.stringValue = "启动失败：\(error.localizedDescription)"
         }
         refresh()
     }
@@ -321,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         do { try server.start(file: file) } catch {
-            statusLabel.stringValue = "启动失败：\(error.localizedDescription)"
+            linkStatus.stringValue = "启动失败：\(error.localizedDescription)"
         }
         refresh()
     }
@@ -334,21 +523,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refresh() {
-        if server.isRunning, let file = currentFile {
+        if server.isRunning, currentFile != nil {
             let host = lanIPv4() ?? "127.0.0.1"
-            let url = "http://\(host):\(server.port)/app.ipa"
-            urlField.stringValue = url
-            statusLabel.stringValue = "服务已启动 · 端口 \(server.port)" + (server.activeDownloads > 0 ? " · 正在下载 \(server.activeDownloads)" : "")
+            urlField.stringValue = "http://\(host):\(server.port)/app.ipa"
+            urlField.textColor = .labelColor
+            linkStatusDot.color = Palette.green
+            linkStatus.stringValue = server.activeDownloads > 0
+                ? "正在下载（\(server.activeDownloads) 个连接）"
+                : "服务运行中 · 端口 \(server.port) · 等待手机连接"
             startButton.title = "停止服务"
+            startButton.kind = .secondary
             copyButton.isEnabled = true
-            qrView.image = qrImage(url)
-            _ = file
+            qrBox.image = qrImage(urlField.stringValue)
         } else {
-            urlField.stringValue = "—"
-            statusLabel.stringValue = currentFile == nil ? "服务未启动" : "服务已停止"
+            urlField.stringValue = "http://192.168.x.x:8765/app.ipa"
+            urlField.textColor = .tertiaryLabelColor
+            linkStatusDot.color = .tertiaryLabelColor
+            linkStatus.stringValue = currentFile == nil ? "选择 IPA 后会自动启动服务" : "服务已停止"
             startButton.title = "启动服务"
+            startButton.kind = .primary
             copyButton.isEnabled = false
-            qrView.image = nil
+            qrBox.image = nil
         }
     }
 

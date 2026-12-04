@@ -8,8 +8,8 @@ image.lockFocus()
 let rect = NSRect(x: 32, y: 32, width: size - 64, height: size - 64)
 let path = NSBezierPath(roundedRect: rect, xRadius: 225, yRadius: 225)
 let gradient = NSGradient(colors: [
-    NSColor(calibratedRed: 0.24, green: 0.22, blue: 0.62, alpha: 1),
-    NSColor(calibratedRed: 0.48, green: 0.27, blue: 0.85, alpha: 1)
+    NSColor(calibratedRed: 0.98, green: 0.63, blue: 0.29, alpha: 1),
+    NSColor(calibratedRed: 0.91, green: 0.46, blue: 0.12, alpha: 1)
 ])!
 gradient.draw(in: path, angle: -60)
 
@@ -47,7 +47,7 @@ if let link = NSImage(systemSymbolName: "link", accessibilityDescription: nil) {
         bg.fill()
         let tint = NSImage(size: scaled.size)
         tint.lockFocus()
-        NSColor(calibratedRed: 0.4, green: 0.25, blue: 0.78, alpha: 1).set()
+        NSColor(calibratedRed: 0.91, green: 0.46, blue: 0.12, alpha: 1).set()
         let r = NSRect(origin: .zero, size: scaled.size)
         scaled.draw(in: r)
         r.fill(using: .sourceAtop)
