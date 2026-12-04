@@ -1,0 +1,10 @@
+# 构建产物
+build/
+*.app
+*.dmg
+*.iconset
+iconmaker
+IPAInstaller
+
+# macOS
+.DS_Store
