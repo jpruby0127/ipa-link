@@ -21,14 +21,14 @@
   <img src="docs/screenshots/light.png" alt="IPA Link 界面预览" width="100%">
 </picture>
 
-一个极简的 macOS 小工具：**把 `.ipa` 拖进窗口，自动在局域网里起一个 HTTP 服务，生成安装链接**。配合 [LiveContainer](https://github.com/LiveContainer/LiveContainer)、SideStore、AltStore 等工具的 **Install from URL** 功能，iPhone 上不用数据线、不用文件传输，粘贴链接即可安装。
+一个极简的 macOS 小工具：**把 `.ipa` 拖进窗口，自动在局域网里起一个 HTTPS 服务（本地 CA 自签），生成安装链接**。配合 [LiveContainer](https://github.com/LiveContainer/LiveContainer)、SideStore、AltStore 等工具的 **Install from URL** 功能，iPhone 上不用数据线、不用文件传输，粘贴链接即可安装。
 
 为什么做这个：用 `python3 -m http.server` 手动传 IPA 也能用，但每次都要敲命令、查 IP、拼 URL。这个 App 把这些步骤变成三次点击。
 
 ## ✨ 功能
 
 - 🎯 **拖入即用**：把 `.ipa` 拖进窗口（甚至拖到 Dock 图标上），服务自动启动
-- 🔗 **一键复制**：链接固定为 `http://<Mac 局域网 IP>:<端口>/app.ipa`，点「复制链接」直接粘贴到手机
+- 🔗 **一键复制**：链接固定为 `https://<Mac 局域网 IP>:<端口>/app.ipa`，点「复制链接」直接粘贴到手机
 - 📱 **二维码**：窗口内显示二维码，手机相机扫码也能拿到地址
 - 🌗 **深色 / 浅色**：跟随系统外观自动切换
 - 🔀 **端口自动避让**：默认 8765，被占用时自动顺延（8765–8769）
@@ -56,6 +56,16 @@ cd ipa-link
 ./build.sh --dmg    # 顺便打一个 DMG
 ```
 
+## 🔐 HTTPS 与证书信任（首次必做）
+
+服务使用本机生成的本地 CA 签发证书（存放在 `~/Library/Application Support/IPA Link/tls/`，不上传、不进仓库）。iOS 默认不信任自签证书，首次使用前：
+
+1. 点窗口里的「导出信任证书」，把 `ipa-link-ca.cer` 隔空投送到 iPhone
+2. iPhone：设置 → 通用 → VPN与设备管理 → 安装该描述文件
+3. 设置 → 通用 → 关于本机 → 证书信任设置 → 打开「IPA Link Local CA」的完全信任
+
+之后链接即为可信 HTTPS。Mac 局域网 IP 变化时服务证书会自动按新 IP 重签，CA 不变，手机不用重复信任。TLS 初始化失败时会自动回退 HTTP 并在窗口状态栏明示。
+
 ## 📖 使用
 
 1. 打开 **IPA 安装链接**
@@ -79,7 +89,7 @@ cd ipa-link
 │  Mac App   │ ────────────▶ │ Network.framework │
 │  (AppKit)  │  自动监听 8765 │  最小 HTTP 服务    │
 └────────────┘               └────────┬─────────┘
-                                      │  http://<Mac IP>:8765/app.ipa
+                                      │  https://<Mac IP>:8765/app.ipa
                                       ▼
                              ┌──────────────────┐
                              │ iPhone（同一 Wi-Fi）│
@@ -118,7 +128,7 @@ App 内置了一个约 150 行的最小 HTTP 文件服务器（基于 `NWListene
 <details>
 <summary><b>English</b></summary>
 
-**IPA Link** is a tiny macOS app that turns a local `.ipa` into a LAN install link. Drag an IPA into the window, and it serves it over HTTP (`http://<mac-ip>:8765/app.ipa`). Paste that URL into LiveContainer / SideStore / AltStore's *Install from URL* to install on your iPhone over Wi-Fi.
+**IPA Link** is a tiny macOS app that turns a local `.ipa` into a LAN install link. Drag an IPA into the window, and it serves it over HTTPS with a local CA (`https://<mac-ip>:8765/app.ipa`). Paste that URL into LiveContainer / SideStore / AltStore's *Install from URL* to install on your iPhone over Wi-Fi.
 
 - Zero dependencies (AppKit + Network.framework), MIT licensed.
 - Download the DMG from [Releases](../../releases/latest), or build with `./build.sh`.

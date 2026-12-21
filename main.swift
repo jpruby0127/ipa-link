@@ -3,6 +3,7 @@ import Network
 import CoreImage
 import UniformTypeIdentifiers
 import Darwin
+import Security
 
 // MARK: - LAN IP
 
@@ -26,7 +27,131 @@ func lanIPv4() -> String? {
     return candidates["en0"] ?? candidates["en1"] ?? candidates.values.first
 }
 
-// MARK: - Minimal HTTP file server (Network.framework)
+
+// MARK: - Local TLS (self-signed CA + server cert for the current LAN IP)
+//
+// Why a local CA instead of one self-signed server cert:
+// iOS rejects self-signed HTTPS by default. With a stable local CA the user
+// installs/trusts the CA once on the iPhone (export button in the UI ->
+// AirDrop -> install profile -> Settings > General > About >
+// Certificate Trust Settings). The server cert is re-issued automatically
+// whenever the Mac's LAN IP changes, so the SAN always matches the URL,
+// while the trusted CA stays the same.
+
+enum LocalTLS {
+    static let p12Password = "ipa-link-local" // protects identity.p12 at rest only; file is 0600
+
+    static var directory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appendingPathComponent("IPA Link/tls", isDirectory: true)
+    }
+    static var caPEM: URL { directory.appendingPathComponent("ca.pem") }
+    static var caDER: URL { directory.appendingPathComponent("ipa-link-ca.cer") }
+
+    private static func run(_ args: [String]) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        proc.arguments = args
+        proc.standardOutput = FileHandle.nullDevice
+        let err = Pipe(); proc.standardError = err
+        try proc.run(); proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let msg = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            throw NSError(domain: "IPALinkTLS", code: Int(proc.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: "openssl \(args.first ?? "") 失败：\(msg.prefix(300))"])
+        }
+    }
+
+    /// Returns a SecIdentity for `host` (LAN IP), creating/re-issuing certs as needed.
+    static func identity(forHost host: String) throws -> SecIdentity {
+        let fm = FileManager.default
+        let dir = directory
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let caKey = dir.appendingPathComponent("ca-key.pem")
+        let key = dir.appendingPathComponent("key.pem")
+        let csr = dir.appendingPathComponent("csr.pem")
+        let cert = dir.appendingPathComponent("cert.pem")
+        let p12 = dir.appendingPathComponent("identity.p12")
+        let hostFile = dir.appendingPathComponent("host.txt")
+        let extFile = dir.appendingPathComponent("server-ext.cnf")
+        let caExtFile = dir.appendingPathComponent("ca-ext.cnf")
+
+        if !fm.fileExists(atPath: caPEM.path) || !fm.fileExists(atPath: caKey.path) {
+            try """
+            [req]
+            distinguished_name = dn
+            x509_extensions = v3_ca
+            prompt = no
+            [dn]
+            CN = IPA Link Local CA
+            [v3_ca]
+            basicConstraints=critical,CA:TRUE
+            keyUsage=critical,keyCertSign,cRLSign
+            subjectKeyIdentifier=hash
+            """.write(to: caExtFile, atomically: true, encoding: .utf8)
+            try run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                     "-keyout", caKey.path, "-out", caPEM.path,
+                     "-days", "3650", "-config", caExtFile.path])
+            try run(["x509", "-in", caPEM.path, "-outform", "der", "-out", caDER.path])
+            try? fm.removeItem(at: hostFile) // force server cert re-issue under the new CA
+        }
+
+        let issuedFor = (try? String(contentsOf: hostFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if issuedFor != host || !fm.fileExists(atPath: p12.path) {
+            try """
+            [v3_req]
+            basicConstraints=critical,CA:FALSE
+            keyUsage=critical,digitalSignature
+            extendedKeyUsage=serverAuth
+            subjectAltName=IP:\(host),IP:127.0.0.1,DNS:localhost,DNS:ipa-link.local
+            """.write(to: extFile, atomically: true, encoding: .utf8)
+            try run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+                     "-keyout", key.path, "-out", csr.path,
+                     "-subj", "/CN=ipa-link.local"])
+            try run(["x509", "-req", "-in", csr.path,
+                     "-CA", caPEM.path, "-CAkey", caKey.path, "-CAcreateserial",
+                     "-out", cert.path, "-days", "825",
+                     "-extensions", "v3_req", "-extfile", extFile.path])
+            try run(["pkcs12", "-export", "-out", p12.path,
+                     "-inkey", key.path, "-in", cert.path, "-certfile", caPEM.path,
+                     "-passout", "pass:\(p12Password)"])
+            try host.write(to: hostFile, atomically: true, encoding: .utf8)
+            for f in [caKey, key, p12] {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: f.path)
+            }
+        }
+
+        let data = try Data(contentsOf: p12)
+        var items: CFArray?
+        let opts = [kSecImportExportPassphrase as String: p12Password] as CFDictionary
+        let status = SecPKCS12Import(data as CFData, opts, &items)
+        guard status == errSecSuccess,
+              let arr = items as? [[String: Any]],
+              let identity = arr.first?[kSecImportItemIdentity as String] else {
+            throw NSError(domain: "IPALinkTLS", code: Int(status),
+                          userInfo: [NSLocalizedDescriptionKey: "导入 TLS 证书失败（\(status)）"])
+        }
+        return identity as! SecIdentity
+    }
+
+    static func parameters(forHost host: String) throws -> NWParameters {
+        let identity = try identity(forHost: host)
+        guard let secIdentity = sec_identity_create(identity) else {
+            throw NSError(domain: "IPALinkTLS", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "创建 TLS identity 失败"])
+        }
+        let tls = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tls.securityProtocolOptions, secIdentity)
+        sec_protocol_options_set_min_tls_protocol_version(tls.securityProtocolOptions, .TLSv12)
+        let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        params.allowLocalEndpointReuse = true
+        return params
+    }
+}
+
+// MARK: - Minimal HTTPS file server (Network.framework)
 
 final class FileServer {
     private var listener: NWListener?
@@ -34,6 +159,10 @@ final class FileServer {
     private(set) var port: UInt16 = 0
     private let queue = DispatchQueue(label: "ipa-link.server")
     private(set) var activeDownloads = 0
+
+    /// true = HTTPS (local CA), false = plain HTTP fallback if TLS setup failed
+    private(set) var isTLS = false
+    private(set) var tlsError: String?
     var onStateChange: (() -> Void)?
 
     func start(file: URL, preferredPort: UInt16 = 8765) throws {
@@ -43,8 +172,18 @@ final class FileServer {
         var lastError: Error = NWError.posix(.EADDRINUSE)
         for p in ports {
             do {
-                let params = NWParameters.tcp
-                params.allowLocalEndpointReuse = true
+                let host = lanIPv4() ?? "127.0.0.1"
+                let params: NWParameters
+                do {
+                    params = try LocalTLS.parameters(forHost: host)
+                    isTLS = true; tlsError = nil
+                } catch {
+                    // Never leave the user with no service: fall back to HTTP and say so in the UI.
+                    let tcp = NWParameters.tcp
+                    tcp.allowLocalEndpointReuse = true
+                    params = tcp
+                    isTLS = false; tlsError = error.localizedDescription
+                }
                 let l = try NWListener(using: params, on: NWEndpoint.Port(rawValue: p)!)
                 var bound = false
                 var bindError: Error? = nil
@@ -466,7 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         copyButton.frame = NSRect(x: 24, y: 16, width: 100, height: 32)
         linkCard.addSubview(copyButton)
 
-        let hint = NSTextField(wrappingLabelWithString: "手机与 Mac 连同一 Wi-Fi · LiveContainer → ＋ → Install from URL · 关闭窗口即停止服务")
+        let hint = NSTextField(wrappingLabelWithString: "同一 Wi-Fi · 首次用 HTTPS：点「导出信任证书」隔空投送到 iPhone 安装并在设置里开启完全信任 · 关闭窗口即停止")
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .tertiaryLabelColor
         hint.frame = NSRect(x: 28, y: 26, width: 604, height: 16)
@@ -515,6 +654,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh()
     }
 
+    @objc private func exportCA() {
+
+        // Ensure the CA exists even before the first server start.
+        _ = try? LocalTLS.identity(forHost: lanIPv4() ?? "127.0.0.1")
+        guard FileManager.default.fileExists(atPath: LocalTLS.caDER.path) else {
+            NSSound.beep(); return
+        }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "ipa-link-ca.cer"
+        panel.allowedContentTypes = [UTType(filenameExtension: "cer")].compactMap { $0 }
+        if panel.runModal() == .OK, let dest = panel.url {
+            try? FileManager.default.removeItem(at: dest)
+            try? FileManager.default.copyItem(at: LocalTLS.caDER, to: dest)
+        }
+
+    }
+
     @objc private func copyURL() {
         guard server.isRunning else { NSSound.beep(); return }
         let pb = NSPasteboard.general
@@ -525,18 +681,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refresh() {
         if server.isRunning, currentFile != nil {
             let host = lanIPv4() ?? "127.0.0.1"
-            urlField.stringValue = "http://\(host):\(server.port)/app.ipa"
+            urlField.stringValue = "\(server.isTLS ? "https" : "http")://\(host):\(server.port)/app.ipa"
             urlField.textColor = .labelColor
             linkStatusDot.color = Palette.green
             linkStatus.stringValue = server.activeDownloads > 0
                 ? "正在下载（\(server.activeDownloads) 个连接）"
-                : "服务运行中 · 端口 \(server.port) · 等待手机连接"
+                : (server.isTLS
+                    ? "HTTPS 运行中 · 端口 \(server.port) · 手机需先信任本地 CA 证书"
+                    : "HTTP 回退运行中（TLS 失败：\(server.tlsError ?? "未知")）")
             startButton.title = "停止服务"
             startButton.kind = .secondary
             copyButton.isEnabled = true
             qrBox.image = qrImage(urlField.stringValue)
         } else {
-            urlField.stringValue = "http://192.168.x.x:8765/app.ipa"
+            urlField.stringValue = "https://192.168.x.x:8765/app.ipa"
             urlField.textColor = .tertiaryLabelColor
             linkStatusDot.color = .tertiaryLabelColor
             linkStatus.stringValue = currentFile == nil ? "选择 IPA 后会自动启动服务" : "服务已停止"
@@ -569,7 +727,8 @@ if let idx = args.firstIndex(of: "--selftest"), idx + 1 < args.count {
     let server = FileServer()
     do {
         try server.start(file: file)
-        print("SELFTEST_URL=http://127.0.0.1:\(server.port)/app.ipa")
+        print("SELFTEST_URL=\(server.isTLS ? "https" : "http")://127.0.0.1:\(server.port)/app.ipa")
+        print("SELFTEST_CA=\(LocalTLS.caDER.path)")
         fflush(stdout)
         RunLoop.current.run(until: Date().addingTimeInterval(seconds))
         server.stop()

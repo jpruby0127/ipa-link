@@ -9,7 +9,7 @@ mkdir -p "$BUILD"
 
 echo "[1/4] 编译主程序…"
 swiftc -O main.swift -o "$BUILD/IPAInstaller" \
-    -framework AppKit -framework Network -framework CoreImage
+    -framework AppKit -framework Network -framework CoreImage -framework Security
 
 echo "[2/4] 准备图标…"
 ICON_SRC=assets/icon_1024.png
